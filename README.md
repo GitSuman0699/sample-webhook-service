@@ -14,7 +14,9 @@ python -m uvicorn webhook_service.app:app --app-dir src
 ```
 
 ## Rate limiting
-`POST /webhooks/events` is rate limited over a moving window. `GET /health` is not.
+`POST /webhooks/events` is rate limited over a fixed window. `GET /health` is not.
+Each bucket's window starts at its first counted request and resets in full when
+it ends, so up to twice the limit can pass in a short burst around a reset.
 
 | Variable | Default | Meaning |
 |---|---|---|

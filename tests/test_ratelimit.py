@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
@@ -50,7 +51,7 @@ def test_over_limit_returns_429_without_side_effects(clock: Clock) -> None:
 
     assert resp.status_code == 429
     assert resp.json() == {"detail": "Rate limit exceeded"}
-    assert resp.headers["Retry-After"] == "61"
+    assert resp.headers["Retry-After"] == "60"
     assert len(app.state.events) == 2
 
 
@@ -83,6 +84,61 @@ def test_rotating_source_cannot_exceed_ip_ceiling() -> None:
     client = make_client(create_app(settings(requests=1, ip_requests=3)))
     statuses = [send(client, f"source-{i}").status_code for i in range(4)]
     assert statuses == [202, 202, 202, 429]
+
+
+def test_expired_keys_are_removed(clock: Clock) -> None:
+    app = create_app(settings())
+    client = make_client(app)
+    for i in range(20):
+        send(client, f"rotated-{i}")
+    storage = app.state.rate_limiter.storage
+
+    def rotated_keys() -> list[str]:
+        keys = [*storage.storage, *storage.expirations, *storage.events]
+        return [key for key in keys if "rotated-" in key]
+
+    assert rotated_keys()
+    clock.now += 61
+    send(client, "later")  # a new hit schedules the storage's expiry pass
+
+    deadline = time.monotonic() + 2
+    while rotated_keys() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert rotated_keys() == []
+
+
+def test_client_disconnect_mid_body_is_a_counted_400() -> None:
+    app = create_app(settings(requests=1))
+
+    def disconnect_mid_body() -> int:
+        messages = iter(
+            [
+                {"type": "http.request", "body": b'{"sour', "more_body": True},
+                {"type": "http.disconnect"},
+            ]
+        )
+        statuses: list[int] = []
+
+        async def receive() -> dict:
+            return next(messages)
+
+        async def respond(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": URL,
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("203.0.113.1", 5000),
+        }
+        asyncio.run(app(scope, receive, respond))
+        return statuses[0]
+
+    assert disconnect_mid_body() == 400
+    assert disconnect_mid_body() == 429
 
 
 def test_rejected_sender_does_not_consume_ip_ceiling() -> None:
@@ -138,7 +194,7 @@ def test_environment_configures_the_app(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("WEBHOOK_RATE_LIMIT_WINDOW_SECONDS", "10")
     client = make_client(create_app())
     assert send(client).status_code == 202
-    assert 1 <= int(send(client).headers["Retry-After"]) <= 11
+    assert 1 <= int(send(client).headers["Retry-After"]) <= 10
 
 
 def test_limiting_can_be_disabled() -> None:

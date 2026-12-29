@@ -60,7 +60,8 @@ def create_app(rate_limit: RateLimitSettings | None = None) -> FastAPI:
 
     route_class = APIRoute
     if rate_limit.enabled:
-        route_class = _rate_limited_route(WebhookRateLimiter(rate_limit))
+        app.state.rate_limiter = WebhookRateLimiter(rate_limit)
+        route_class = _rate_limited_route(app.state.rate_limiter)
     webhooks = APIRouter(route_class=route_class)
 
     @webhooks.post(

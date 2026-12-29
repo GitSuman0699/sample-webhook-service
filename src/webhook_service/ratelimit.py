@@ -1,6 +1,6 @@
 """Rate limiting for the webhook endpoint, built on the ``limits`` library.
 
-Each request is checked against two moving-window buckets:
+Each request is checked against two fixed-window buckets:
 
 * ``(client IP, source)``: keeps one sender from using up another's quota.
 * ``client IP``: a ceiling, because ``source`` is unauthenticated input and
@@ -23,7 +23,8 @@ from ipaddress import IPv6Address, ip_address, ip_network
 from fastapi import Request
 from limits import RateLimitItemPerSecond
 from limits.storage import MemoryStorage
-from limits.strategies import MovingWindowRateLimiter
+from limits.strategies import FixedWindowRateLimiter
+from starlette.requests import ClientDisconnect
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,10 @@ class WebhookRateLimiter:
     """In-memory limiter; counts are per process and reset on restart."""
 
     def __init__(self, settings: RateLimitSettings) -> None:
-        self._limiter = MovingWindowRateLimiter(MemoryStorage())
+        self.storage = MemoryStorage()
+        # Fixed window, because MemoryStorage frees its expired keys. It never removes
+        # moving-window keys, which callers could create without bound via ``source``.
+        self._limiter = FixedWindowRateLimiter(self.storage)
         self._sender_limit = RateLimitItemPerSecond(settings.requests, settings.window_seconds)
         self._ip_limit = RateLimitItemPerSecond(settings.ip_requests, settings.window_seconds)
 
@@ -94,7 +98,8 @@ class WebhookRateLimiter:
         """Count the request, or return the Retry-After seconds if it is over a limit."""
         try:
             body = await request.json()  # cached, so FastAPI does not re-read it
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError, ClientDisconnect):
+            # FastAPI reads the body again and produces the error response.
             body = None
         source = body.get("source") if isinstance(body, dict) else None
         # Requests without a usable source share one bucket per client.
@@ -114,7 +119,6 @@ class WebhookRateLimiter:
 
         # Rejected requests are not counted, so retrying does not extend the wait.
         reset = max(self._limiter.get_window_stats(item, *ids).reset_time for item, ids in full)
-        # An entry still counts at exactly reset_time, hence floor + 1.
-        retry_after = max(1, math.floor(reset - time.time()) + 1)
+        retry_after = max(1, math.ceil(reset - time.time()))
         logger.warning("Rate limited webhook from client=%s source=%r", client, source)
         return retry_after
