@@ -39,6 +39,10 @@ def create_app() -> FastAPI:
             "total_received": len(app.state.events),
         }
 
+    @app.get("/webhooks/count")
+    def count_webhooks() -> dict[str, int]:
+        return {"total_received": len(app.state.events)}
+
     return app
 
 

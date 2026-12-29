@@ -27,6 +27,23 @@ def test_accepts_valid_webhook_event() -> None:
     assert body["total_received"] == 1
 
 
+def test_webhook_count_reflects_received_events() -> None:
+    app = create_app()
+    client = TestClient(app)
+
+    resp = client.get("/webhooks/count")
+    assert resp.status_code == 200
+    assert resp.json() == {"total_received": 0}
+
+    for event_type in ("push", "pull_request"):
+        client.post("/webhooks/events", json={"source": "github", "event_type": event_type})
+
+    resp = client.get("/webhooks/count")
+    assert resp.status_code == 200
+    assert len(app.state.events) == 2
+    assert resp.json() == {"total_received": len(app.state.events)}
+
+
 def test_rejects_missing_required_fields() -> None:
     client = TestClient(create_app())
     resp = client.post("/webhooks/events", json={"source": "", "event_type": "push"})
