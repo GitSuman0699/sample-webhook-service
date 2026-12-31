@@ -1,4 +1,7 @@
-"""Minimal FastAPI webhook receiver (intentionally un-throttled baseline)."""
+"""Minimal FastAPI webhook receiver (intentionally un-throttled baseline).
+
+The service neither reads nor emits the ``Retry-After`` header.
+"""
 
 from __future__ import annotations
 
