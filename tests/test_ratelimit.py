@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import random
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from webhook_service.app import create_app
-from webhook_service.ratelimit import RateLimitSettings, client_key
+from webhook_service.ratelimit import RateLimitSettings, WebhookRateLimiter, client_key
 
 URL = "/webhooks/events"
 
@@ -26,7 +30,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     fake = Clock()
-    monkeypatch.setattr(time, "time", fake)
+    monkeypatch.setattr("webhook_service.ratelimit.monotonic", fake)
     return fake
 
 
@@ -86,25 +90,117 @@ def test_rotating_source_cannot_exceed_ip_ceiling() -> None:
     assert statuses == [202, 202, 202, 429]
 
 
-def test_expired_keys_are_removed(clock: Clock) -> None:
-    app = create_app(settings())
-    client = make_client(app)
+def test_idle_keys_are_removed(clock: Clock) -> None:
+    limiter = WebhookRateLimiter(settings())
     for i in range(20):
-        send(client, f"rotated-{i}")
-    storage = app.state.rate_limiter.storage
+        limiter._acquire("client", f"rotated-{i}")
+    clock.now += 30
+    limiter._acquire("client", "rotated-0")  # still active, so it must survive
 
-    def rotated_keys() -> list[str]:
-        keys = [*storage.storage, *storage.expirations, *storage.events]
-        return [key for key in keys if "rotated-" in key]
+    clock.now += 30
+    limiter._acquire("client", "later")
 
-    assert rotated_keys()
-    clock.now += 61
-    send(client, "later")  # a new hit schedules the storage's expiry pass
+    assert set(limiter._logs) == {
+        ("sender", "client", "rotated-0"),
+        ("sender", "client", "later"),
+        ("ip", "client"),
+    }
 
-    deadline = time.monotonic() + 2
-    while rotated_keys() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert rotated_keys() == []
+
+def test_rejected_requests_create_no_keys() -> None:
+    limiter = WebhookRateLimiter(settings(requests=1, ip_requests=1))
+    limiter._acquire("client", "first")
+    for i in range(20):
+        assert limiter._acquire("client", f"rotated-{i}") is not None
+    assert len(limiter._logs) == 2
+
+
+@pytest.mark.parametrize("rotate_source", [False, True])
+def test_boundary_burst_cannot_exceed_allowance(clock: Clock, rotate_source: bool) -> None:
+    """A fixed window opened at t=0 admits 4 at t=59 and 5 more at t=61."""
+    limits = settings(requests=5, ip_requests=5 if rotate_source else 100)
+    client = make_client(create_app(limits))
+    start = clock.now
+
+    def burst(at: float, count: int) -> int:
+        clock.now = start + at
+        sources = [f"s-{at}-{i}" if rotate_source else "github" for i in range(count)]
+        return [send(client, source).status_code for source in sources].count(202)
+
+    assert burst(0, 1) == 1
+    assert burst(59, 4) == 4
+    assert burst(61, 5) == 1  # only the t=0 request has left the window
+
+
+def test_capacity_returns_one_request_at_a_time(clock: Clock) -> None:
+    client = make_client()
+    start = clock.now
+    assert send(client).status_code == 202
+    clock.now = start + 10
+    assert send(client).status_code == 202
+
+    clock.now = start + 59.9
+    assert send(client).status_code == 429
+    clock.now = start + 60
+    assert [send(client).status_code for _ in range(2)] == [202, 429]
+    clock.now = start + 70
+    assert [send(client).status_code for _ in range(2)] == [202, 429]
+
+
+def test_matches_rolling_window_model_for_random_traffic(clock: Clock) -> None:
+    limiter = WebhookRateLimiter(RateLimitSettings(requests=3, ip_requests=5, window_seconds=10))
+    rng = random.Random(1234)
+    admitted: list[tuple[float, str]] = []
+
+    for _ in range(2000):
+        clock.now += rng.choice([0, 0.25, 0.5, 1, 3, 11])
+        source = rng.choice("abc")
+        recent = [s for t, s in admitted if t > clock.now - 10]
+        expected = recent.count(source) < 3 and len(recent) < 5
+
+        assert (limiter._acquire("client", source) is None) is expected
+        if expected:
+            admitted.append((clock.now, source))
+
+
+def test_concurrent_threads_cannot_over_admit(monkeypatch: pytest.MonkeyPatch) -> None:
+    limiter = WebhookRateLimiter(settings(requests=10))
+    live_log = limiter._live_log
+
+    def slow_live_log(*args):
+        log = live_log(*args)
+        count = list(log)
+        time.sleep(0.001)  # widen the gap between checking and recording
+        assert len(count) <= 10
+        return log
+
+    monkeypatch.setattr(limiter, "_live_log", slow_live_log)
+    start = threading.Barrier(25)
+
+    def attempt(_: int) -> bool:
+        start.wait()
+        return limiter._acquire("client", "github") is None
+
+    with ThreadPoolExecutor(max_workers=25) as pool:
+        results = list(pool.map(attempt, range(25)))
+
+    assert results.count(True) == 10
+
+
+def test_concurrent_http_requests_cannot_over_admit() -> None:
+    app = create_app(settings(requests=10))
+
+    async def fire() -> list[int]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            event = {"source": "github", "event_type": "push"}
+            responses = await asyncio.gather(*(client.post(URL, json=event) for _ in range(25)))
+        return [r.status_code for r in responses]
+
+    statuses = asyncio.run(fire())
+
+    assert (statuses.count(202), statuses.count(429)) == (10, 15)
+    assert len(app.state.events) == 10
 
 
 def test_client_disconnect_mid_body_is_a_counted_400() -> None:

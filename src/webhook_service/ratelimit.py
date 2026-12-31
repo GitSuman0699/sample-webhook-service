@@ -1,10 +1,14 @@
-"""Rate limiting for the webhook endpoint, built on the ``limits`` library.
+"""Sliding-window rate limiting for the webhook endpoint.
 
-Each request is checked against two fixed-window buckets:
+Each request is checked against two buckets:
 
 * ``(client IP, source)``: keeps one sender from using up another's quota.
 * ``client IP``: a ceiling, because ``source`` is unauthenticated input and
   could otherwise be rotated to obtain unlimited fresh buckets.
+
+A bucket is a log of admission times, so no span of ``window_seconds`` ever holds
+more than the configured number of admitted requests. Memory grows with the number
+of requests admitted in the current window; rejected requests store nothing.
 
 The client IP is ``request.client``. Forwarded headers are never read here; the
 ASGI server applies them for the proxies it has been configured to trust.
@@ -15,15 +19,14 @@ from __future__ import annotations
 import logging
 import math
 import os
-import time
+import threading
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from ipaddress import IPv6Address, ip_address, ip_network
+from time import monotonic
 
 from fastapi import Request
-from limits import RateLimitItemPerSecond
-from limits.storage import MemoryStorage
-from limits.strategies import FixedWindowRateLimiter
 from starlette.requests import ClientDisconnect
 
 logger = logging.getLogger(__name__)
@@ -87,12 +90,10 @@ class WebhookRateLimiter:
     """In-memory limiter; counts are per process and reset on restart."""
 
     def __init__(self, settings: RateLimitSettings) -> None:
-        self.storage = MemoryStorage()
-        # Fixed window, because MemoryStorage frees its expired keys. It never removes
-        # moving-window keys, which callers could create without bound via ``source``.
-        self._limiter = FixedWindowRateLimiter(self.storage)
-        self._sender_limit = RateLimitItemPerSecond(settings.requests, settings.window_seconds)
-        self._ip_limit = RateLimitItemPerSecond(settings.ip_requests, settings.window_seconds)
+        self._settings = settings
+        # Ordered by each key's latest admission, so idle keys collect at the front.
+        self._logs: OrderedDict[tuple[str, ...], deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
 
     async def check(self, request: Request) -> int | None:
         """Count the request, or return the Retry-After seconds if it is over a limit."""
@@ -106,19 +107,47 @@ class WebhookRateLimiter:
         source = source[:MAX_SOURCE_KEY_LENGTH] if isinstance(source, str) else ""
         client = client_key(request.client.host) if request.client else "unknown"
 
-        # No awaits below: testing and counting must not interleave between requests.
+        retry_after = self._acquire(client, source)
+        if retry_after is not None:
+            logger.warning("Rate limited webhook from client=%s source=%r", client, source)
+        return retry_after
+
+    def _acquire(self, client: str, source: str) -> int | None:
+        """Atomically record one request in both buckets, or in neither."""
+        window = self._settings.window_seconds
         buckets = (
-            (self._sender_limit, ("sender", client, source)),
-            (self._ip_limit, ("ip", client)),
+            (("sender", client, source), self._settings.requests),
+            (("ip", client), self._settings.ip_requests),
         )
-        full = [(item, ids) for item, ids in buckets if not self._limiter.test(item, *ids)]
-        if not full:
-            for item, ids in buckets:
-                self._limiter.hit(item, *ids)
+        with self._lock:
+            # Read inside the lock so every log stays in time order.
+            now = monotonic()
+            cutoff = now - window
+            self._evict_idle(cutoff)
+
+            # A full log frees a slot when its oldest entry leaves the window.
+            waits = [
+                window - (now - log[0])
+                for key, limit in buckets
+                if len(log := self._live_log(key, cutoff)) >= limit
+            ]
+            if waits:
+                # Rejected requests are not recorded, so retrying does not extend the wait.
+                return max(1, math.ceil(max(waits)))
+
+            for key, _ in buckets:
+                self._logs.setdefault(key, deque()).append(now)
+                self._logs.move_to_end(key)
             return None
 
-        # Rejected requests are not counted, so retrying does not extend the wait.
-        reset = max(self._limiter.get_window_stats(item, *ids).reset_time for item, ids in full)
-        retry_after = max(1, math.ceil(reset - time.time()))
-        logger.warning("Rate limited webhook from client=%s source=%r", client, source)
-        return retry_after
+    def _live_log(self, key: tuple[str, ...], cutoff: float) -> deque[float]:
+        """Return the key's admissions after ``cutoff``, without creating the key."""
+        log = self._logs.get(key, deque())
+        while log and log[0] <= cutoff:
+            log.popleft()
+        return log
+
+    def _evict_idle(self, cutoff: float) -> None:
+        """Drop keys with no admission after ``cutoff``."""
+        while self._logs and next(iter(self._logs.values()))[-1] <= cutoff:
+            self._logs.popitem(last=False)

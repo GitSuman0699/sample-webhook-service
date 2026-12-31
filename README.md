@@ -14,9 +14,11 @@ python -m uvicorn webhook_service.app:app --app-dir src
 ```
 
 ## Rate limiting
-`POST /webhooks/events` is rate limited over a fixed window. `GET /health` is not.
-Each bucket's window starts at its first counted request and resets in full when
-it ends, so up to twice the limit can pass in a short burst around a reset.
+`POST /webhooks/events` is rate limited over a sliding window: no span of
+`WEBHOOK_RATE_LIMIT_WINDOW_SECONDS` ever admits more than the configured number of
+requests, so there is no burst at a window boundary. Capacity returns one request
+at a time, as each earlier request becomes a full window old. `GET /health` and
+`GET /webhooks/count` are not limited.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -55,6 +57,9 @@ IP and bypass the limit. A local reverse proxy must set or append
 ### Limitations
 - Counts are held in memory, per process. With N workers or instances the
   effective limit is up to N times higher, and restarts reset the counts.
+- Memory grows with the requests admitted in the current window (one timestamp
+  per request in each of the two buckets), so very high limits cost more memory.
+  Idle buckets are freed when the next request arrives.
 - The endpoint has **no authentication**, so `source` is whatever the caller
   says it is. Once signature verification exists, key on the verified identity.
 
