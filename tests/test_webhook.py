@@ -27,6 +27,15 @@ def test_accepts_valid_webhook_event() -> None:
     assert body["total_received"] == 1
 
 
+def test_omitted_payload_defaults_to_empty_object() -> None:
+    app = create_app()
+    client = TestClient(app)
+    resp = client.post("/webhooks/events", json={"source": "github", "event_type": "push"})
+    assert resp.status_code == 202
+    assert resp.json()["accepted"] is True
+    assert app.state.events[0]["payload"] == {}
+
+
 def test_webhook_count_reflects_received_events() -> None:
     app = create_app()
     client = TestClient(app)
