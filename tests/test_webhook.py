@@ -48,3 +48,15 @@ def test_rejects_missing_required_fields() -> None:
     client = TestClient(create_app())
     resp = client.post("/webhooks/events", json={"source": "", "event_type": "push"})
     assert resp.status_code == 422
+
+
+def test_rejects_non_object_payload_without_storing_event() -> None:
+    app = create_app()
+    client = TestClient(app)
+    resp = client.post(
+        "/webhooks/events",
+        json={"source": "github", "event_type": "push", "payload": ["not", "an", "object"]},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["detail"][0]["loc"] == ["body", "payload"]
+    assert app.state.events == []
