@@ -48,3 +48,21 @@ def test_rejects_missing_required_fields() -> None:
     client = TestClient(create_app())
     resp = client.post("/webhooks/events", json={"source": "", "event_type": "push"})
     assert resp.status_code == 422
+
+
+def test_duplicate_delivery_is_recorded_separately_without_deduplication() -> None:
+    """The service does not deduplicate: a repeated delivery is a new event."""
+    app = create_app()
+    client = TestClient(app)
+    delivery = {"source": "github", "event_type": "push", "payload": {"ref": "refs/heads/main"}}
+
+    first = client.post("/webhooks/events", json=delivery)
+    second = client.post("/webhooks/events", json=delivery)
+
+    assert first.status_code == second.status_code == 202
+    assert first.json()["id"] != second.json()["id"]
+    assert app.state.events == [
+        {"id": first.json()["id"], **delivery},
+        {"id": second.json()["id"], **delivery},
+    ]
+    assert client.get("/webhooks/count").json() == {"total_received": 2}
