@@ -144,8 +144,28 @@ def test_invalid_body_does_not_claim_the_key() -> None:
     assert post(client, "k1").status_code == 202
 
 
+def post_nested(client: TestClient, depth: int, key: str | None = None):
+    """Send a payload nested ``depth`` levels, built as text to avoid recursion."""
+    nested = "[" * depth + "]" * depth
+    body = f'{{"source": "github", "event_type": "push", "payload": {{"a": {nested}}}}}'
+    headers = {"Content-Type": "application/json"}
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    return client.post("/webhooks/events", content=body, headers=headers)
+
+
+@pytest.mark.parametrize("key", [None, "k1"])
+def test_deeply_nested_payload_is_accepted(key: str | None) -> None:
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    first = post_nested(client, 400, key)
+
+    assert first.status_code == 202
+    assert post_nested(client, 400, key).status_code == 202
+    assert count(client) == (2 if key is None else 1)
+
+
 @pytest.mark.parametrize(
-    "options", [{"idempotency_ttl_seconds": 0}, {"idempotency_max_entries": 0}]
+    "options",[{"idempotency_ttl_seconds": 0}, {"idempotency_max_entries": 0}]
 )
 def test_invalid_limits_are_rejected(options: dict[str, int]) -> None:
     with pytest.raises(ValueError):
