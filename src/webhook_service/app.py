@@ -70,10 +70,24 @@ def create_app(
                 status_code=400,
                 detail="Idempotency-Key must be 1-255 printable ASCII characters",
             )
+        # Read the attributes directly: model_dump() would copy the whole payload
+        # and may impose its own nesting limit, which unkeyed requests never hit.
+        try:
+            request_fingerprint = fingerprint(
+                {
+                    "source": event.source,
+                    "event_type": event.event_type,
+                    "payload": event.payload,
+                }
+            )
+        except RecursionError:
+            raise HTTPException(
+                status_code=400, detail="Payload is nested too deeply"
+            ) from None
         try:
             body, replayed = app.state.idempotency.execute(
                 idempotency_key,
-                fingerprint(event.model_dump()),
+                request_fingerprint,
                 lambda: record_event(event),
             )
         except IdempotencyConflict:

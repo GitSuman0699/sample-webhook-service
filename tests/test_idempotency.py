@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from threading import Event
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from webhook_service.app import create_app
+from webhook_service.idempotency import IdempotencyStore
 
 EVENT = {"source": "github", "event_type": "push", "payload": {"a": 1, "b": 2}}
 
@@ -121,6 +123,50 @@ def test_concurrent_duplicates_record_one_event() -> None:
     assert {r.status_code for r in responses} == {202}
     assert len({r.json()["id"] for r in responses}) == 1
     assert count(client) == 1
+
+
+def test_duplicate_waits_for_the_operation_in_flight() -> None:
+    store = IdempotencyStore()
+    started, release = Event(), Event()
+    calls: list[str] = []
+
+    def slow() -> dict[str, Any]:
+        calls.append("first")
+        started.set()
+        assert release.wait(5)
+        return {"id": "first"}
+
+    def duplicate() -> dict[str, Any]:
+        calls.append("second")
+        return {"id": "second"}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(store.execute, "k1", "f", slow)
+        assert started.wait(5)
+        second = pool.submit(store.execute, "k1", "f", duplicate)
+        try:
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.2)
+        finally:
+            release.set()
+
+    assert first.result() == ({"id": "first"}, False)
+    assert second.result() == ({"id": "first"}, True)
+    assert calls == ["first"]
+
+
+def test_fingerprint_recursion_error_returns_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def too_deep(data: dict[str, Any]) -> str:
+        raise RecursionError
+
+    monkeypatch.setattr("webhook_service.app.fingerprint", too_deep)
+    client = TestClient(create_app())
+
+    assert post(client, "k1").status_code == 400
+    assert count(client) == 0
+    assert post(client).status_code == 202
 
 
 @pytest.mark.parametrize("key", ["", "x" * 256, "a\tb"])
