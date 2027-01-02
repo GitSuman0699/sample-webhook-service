@@ -170,3 +170,16 @@ def test_deeply_nested_payload_is_accepted(key: str | None) -> None:
 def test_invalid_limits_are_rejected(options: dict[str, int]) -> None:
     with pytest.raises(ValueError):
         create_app(**options)
+
+
+def test_depth_probe() -> None:
+    seen = {}
+    for depth in (254, 256, 600, 900, 990, 1200, 1500, 3000, 6000, 12000, 50000, 200000):
+        client = TestClient(create_app(), raise_server_exceptions=False)
+        seen[depth] = (
+            post_nested(client, depth).status_code,
+            post_nested(client, depth, "k1").status_code,
+        )
+    import pydantic, pydantic_core
+
+    assert False, f"{pydantic.VERSION} {pydantic_core.__version__} {seen}"
