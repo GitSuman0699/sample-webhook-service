@@ -164,22 +164,27 @@ def test_deeply_nested_payload_is_accepted(key: str | None) -> None:
     assert count(client) == (2 if key is None else 1)
 
 
+def test_keyed_requests_never_500_near_the_nesting_limit() -> None:
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    # The parser's limit varies by platform, so search for the deepest accepted one.
+    accepted, rejected = 400, 200_000
+    while rejected - accepted > 1:
+        middle = (accepted + rejected) // 2
+        if post_nested(client, middle).status_code == 202:
+            accepted = middle
+        else:
+            rejected = middle
+
+    statuses = {
+        depth: post_nested(client, depth, f"k{depth}").status_code
+        for depth in range(accepted - 40, accepted + 3)
+    }
+    assert set(statuses.values()) <= {202, 400}, statuses
+
+
 @pytest.mark.parametrize(
-    "options",[{"idempotency_ttl_seconds": 0}, {"idempotency_max_entries": 0}]
+    "options", [{"idempotency_ttl_seconds": 0}, {"idempotency_max_entries": 0}]
 )
 def test_invalid_limits_are_rejected(options: dict[str, int]) -> None:
     with pytest.raises(ValueError):
         create_app(**options)
-
-
-def test_depth_probe() -> None:
-    seen = {}
-    for depth in (254, 256, 600, 900, 990, 1200, 1500, 3000, 6000, 12000, 50000, 200000):
-        client = TestClient(create_app(), raise_server_exceptions=False)
-        seen[depth] = (
-            post_nested(client, depth).status_code,
-            post_nested(client, depth, "k1").status_code,
-        )
-    import pydantic, pydantic_core
-
-    assert False, f"{pydantic.VERSION} {pydantic_core.__version__} {seen}"
