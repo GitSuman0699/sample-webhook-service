@@ -48,3 +48,20 @@ def test_rejects_missing_required_fields() -> None:
     client = TestClient(create_app())
     resp = client.post("/webhooks/events", json={"source": "", "event_type": "push"})
     assert resp.status_code == 422
+
+
+def test_rejected_webhook_leaves_count_unchanged() -> None:
+    client = TestClient(create_app())
+    # Seed one accepted event so the check also catches a reset to zero.
+    resp = client.post("/webhooks/events", json={"source": "github", "event_type": "push"})
+    assert resp.status_code == 202
+
+    before = client.get("/webhooks/count")
+    assert before.status_code == 200
+
+    resp = client.post("/webhooks/events", json={"source": "", "event_type": "push"})
+    assert resp.status_code == 422
+
+    after = client.get("/webhooks/count")
+    assert after.status_code == 200
+    assert after.json() == before.json()
